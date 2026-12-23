@@ -6,6 +6,7 @@ use core::task::{RawWaker, Waker};
 use crate::header::Header;
 use crate::raw::drop_weak;
 use crate::state::*;
+use crate::task::set_canceled;
 use crate::utils::abort;
 
 /// A waker that doesn't keep its task alive.
@@ -15,14 +16,15 @@ use crate::utils::abort;
 /// `WeakWaker` lets the executor reach the task for as long as it exists without affecting when it
 /// gets dropped.
 ///
-/// This is useful for canceling the remaining tasks when an executor shuts down: wake each of them,
-/// then drop the [`Runnable`]s this schedules.
+/// This is useful for canceling the remaining tasks when an executor shuts down: [`cancel()`] each
+/// of them, then run or drop the [`Runnable`]s this schedules.
 ///
 /// A `WeakWaker` doesn't keep the future, its output, the metadata, or the schedule function alive,
 /// but the memory they were stored in is only freed once all `WeakWaker`s are dropped.
 ///
 /// Created by [`Runnable::weak_waker()`].
 ///
+/// [`cancel()`]: WeakWaker::cancel()
 /// [`Runnable`]: crate::Runnable
 /// [`Runnable::weak_waker()`]: crate::Runnable::weak_waker
 ///
@@ -40,9 +42,9 @@ use crate::utils::abort;
 /// let weak = runnable.weak_waker();
 /// runnable.run();
 ///
-/// // Cancel the task by scheduling it and dropping its `Runnable`.
-/// weak.upgrade().unwrap().wake();
-/// drop(r.recv().unwrap());
+/// // Cancel the task, then let the executor drop its future.
+/// weak.cancel();
+/// r.recv().unwrap().run();
 ///
 /// assert!(weak.upgrade().is_none());
 /// assert_eq!(future::block_on(task.fallible()), None);
@@ -128,6 +130,23 @@ impl WeakWaker {
                     Err(s) => state = s,
                 }
             }
+        }
+    }
+
+    /// Cancels the task, even if it was detached.
+    ///
+    /// Like dropping the [`Task`], this closes the task and schedules it one last time, unless it
+    /// is already scheduled or running. The executor then drops the future without polling it when
+    /// it runs or drops the [`Runnable`]. A task that is being polled is dropped after that poll.
+    ///
+    /// Does nothing if the task has completed or was already canceled.
+    ///
+    /// [`Task`]: crate::Task
+    /// [`Runnable`]: crate::Runnable
+    pub fn cancel(&self) {
+        // Canceling schedules the task, so it needs a reference to the task that is still alive.
+        if let Some(_waker) = self.upgrade() {
+            set_canceled(self.ptr.as_ptr());
         }
     }
 }

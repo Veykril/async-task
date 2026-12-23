@@ -299,7 +299,7 @@ fn set_detached<T>(ptr: *const ()) -> Option<Result<T, Panic>> {
 
 /// Puts the task in canceled state.
 #[inline(never)]
-fn set_canceled(ptr: *const ()) {
+pub(crate) fn set_canceled(ptr: *const ()) {
     let header = ptr as *const Header;
 
     unsafe {

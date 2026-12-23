@@ -273,3 +273,120 @@ fn upgrade_races_with_destruction() {
         assert_eq!(parts.drops.get(), 1);
     }
 }
+
+#[test]
+fn cancel_scheduled_or_parked_task() {
+    for detach in [false, true] {
+        for park in [false, true] {
+            let parts = parked();
+            let weak = parts.runnable.weak_waker();
+            let mut task = Some(parts.task);
+            if detach {
+                task.take().unwrap().detach();
+            }
+            let runnable = if park {
+                parts.runnable.run();
+                weak.cancel();
+                parts.queue.try_recv().unwrap()
+            } else {
+                weak.cancel();
+                parts.runnable
+            };
+            // Canceling again, and waking the task late, have no effect.
+            weak.cancel();
+            parts.wakers.try_iter().for_each(Waker::wake);
+            assert!(parts.queue.try_recv().is_err());
+
+            assert_eq!(parts.drops.get(), 0);
+            assert!(!runnable.run());
+            assert_eq!(parts.drops.get(), 1);
+            assert!(parts.wakers.try_recv().is_err());
+            if let Some(task) = task {
+                assert_eq!(future::block_on(task.fallible()), None);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancel_running_task() {
+    let (sender, receiver) = flume::bounded::<async_task::WeakWaker>(1);
+    let (schedule, queue) = flume::unbounded::<Runnable>();
+    let drops = Drops::default();
+    let guard = drops.guard();
+    let in_poll = drops.clone();
+    let future = async move {
+        let _guard = guard;
+        receiver.recv().unwrap().cancel();
+        assert_eq!(in_poll.get(), 0);
+        future::pending::<()>().await;
+    };
+    let (runnable, task) = async_task::spawn(future, move |runnable| {
+        schedule.send(runnable).unwrap();
+    });
+    sender.send(runnable.weak_waker()).unwrap();
+    runnable.run();
+    assert_eq!(drops.get(), 1);
+    assert!(queue.try_recv().is_err());
+    assert_eq!(future::block_on(task.fallible()), None);
+}
+
+#[test]
+fn cancel_does_not_discard_a_finished_output() {
+    let (runnable, task) = async_task::spawn(async { 42 }, |_| unreachable!());
+    let weak = runnable.weak_waker();
+    runnable.run();
+    weak.cancel();
+    assert_eq!(future::block_on(task), 42);
+}
+
+#[test]
+fn cancel_wakes_the_awaiter() {
+    let parts = parked();
+    let weak = parts.runnable.weak_waker();
+    parts.runnable.run();
+    let queue = parts.queue;
+    let task = parts.task.fallible();
+    Parallel::new()
+        .add(move || assert_eq!(future::block_on(task), None))
+        .add(move || {
+            weak.cancel();
+            queue.recv().unwrap().run();
+        })
+        .run();
+}
+
+#[test]
+fn cancel_races_with_wakes_and_drops() {
+    let iterations = if cfg!(miri) { 50 } else { 10_000 };
+    for i in 0..iterations {
+        let parts = parked();
+        let weak = parts.runnable.weak_waker();
+        let mut task = Some(parts.task);
+        if i % 2 == 0 {
+            task.take().unwrap().detach();
+        }
+        parts.runnable.run();
+        let waker = parts.wakers.recv().unwrap();
+        let racing = weak.clone();
+
+        Parallel::new()
+            .add(move || {
+                if i % 3 == 0 {
+                    waker.wake();
+                } else {
+                    drop(waker);
+                }
+                drop(task);
+            })
+            .add(move || weak.cancel())
+            .add(move || racing.cancel())
+            .run();
+
+        // The task is scheduled exactly once, and never polled again.
+        parts.queue.try_recv().unwrap().run();
+        assert!(parts.queue.try_recv().is_err());
+        assert!(parts.wakers.try_recv().is_err());
+        assert_eq!(parts.drops.get(), 1);
+    }
+}
