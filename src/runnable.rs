@@ -515,15 +515,20 @@ impl<M> Builder<M> {
     ///   thread.
     /// - If `Fut` is not `'static`, borrowed non-metadata variables must outlive its [`Runnable`].
     /// - If `schedule` is not [`Send`] and [`Sync`], all instances of the [`Runnable`]'s [`Waker`]
-    ///   must be used and dropped on the original thread.
+    ///   must be used and dropped on the original thread. [`WeakWaker::upgrade()`] and
+    ///   [`WeakWaker::cancel()`] must also be called there, because they create such a [`Waker`] and
+    ///   can call or drop `schedule`.
     /// - If `schedule` is not `'static`, borrowed variables must outlive all instances of the
     ///   [`Runnable`]'s [`Waker`].
-    /// - If `M` is not [`Send`], it must be dropped on the original thread.
+    /// - If `M` is not [`Send`], it must be dropped on the original thread. The last [`Task`],
+    ///   [`Runnable`] or [`Waker`] drops it, including the [`Waker`] that [`WeakWaker::cancel()`]
+    ///   uses.
     /// - If `M` is not [`Sync`], it must not be shared across threads.
     /// - If `M` is not `'static`, borrowed variables must outlive the [`Task`], its [`Runnable`],
     ///   and all instances of its [`Waker`]s.
-    /// - References into the metadata passed to `future` must not outlive the task allocation,
-    ///   even if `M: 'static`.
+    /// - References into the metadata passed to `future` must not outlive the metadata, even if
+    ///   `M: 'static`. It is dropped with the last [`Task`], [`Runnable`] or [`Waker`]. A
+    ///   [`WeakWaker`] only keeps the memory allocated, not the metadata alive.
     ///
     /// # Examples
     ///
@@ -651,7 +656,9 @@ where
 ///   thread.
 /// - If `future` is not `'static`, borrowed variables must outlive its [`Runnable`].
 /// - If `schedule` is not [`Send`] and [`Sync`], all instances of the [`Runnable`]'s [`Waker`]
-///   must be used and dropped on the original thread.
+///   must be used and dropped on the original thread. [`WeakWaker::upgrade()`] and
+///   [`WeakWaker::cancel()`] must also be called there, because they create such a [`Waker`] and
+///   can call or drop `schedule`.
 /// - If `schedule` is not `'static`, borrowed variables must outlive all instances of the
 ///   [`Runnable`]'s [`Waker`].
 ///

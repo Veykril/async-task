@@ -141,6 +141,11 @@ impl WeakWaker {
     ///
     /// Does nothing if the task has completed or was already canceled.
     ///
+    /// This can call the schedule function on the current thread. For a task created by
+    /// [`spawn_unchecked()`] whose schedule function isn't [`Send`] and [`Sync`], only call this on
+    /// the original thread.
+    ///
+    /// [`spawn_unchecked()`]: crate::spawn_unchecked()
     /// [`Task`]: crate::Task
     /// [`Runnable`]: crate::Runnable
     pub fn cancel(&self) {
