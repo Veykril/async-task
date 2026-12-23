@@ -154,6 +154,10 @@ macro_rules! allocate_task {
                 state: core::sync::atomic::AtomicUsize::new(SCHEDULED | TASK | REFERENCE),
                 #[cfg(feature = "portable-atomic")]
                 state: portable_atomic::AtomicUsize::new(SCHEDULED | TASK | REFERENCE),
+                #[cfg(not(feature = "portable-atomic"))]
+                weak: core::sync::atomic::AtomicU32::new(1),
+                #[cfg(feature = "portable-atomic")]
+                weak: portable_atomic::AtomicU32::new(1),
                 awaiter: core::cell::UnsafeCell::new(None),
                 vtable: &RawTask::<$f, <$f as Future>::Output, $s, $m>::TASK_VTABLE,
                 #[cfg(feature = "std")]
@@ -655,15 +659,18 @@ unsafe fn destroy<S, M>(ptr: *const ()) {
 
     // We need a safeguard against panics because destructors can panic.
     abort_on_panic(|| {
-        // Drop the header along with the metadata.
-        (ptr as *mut HeaderWithMetadata<M>).drop_in_place();
+        // Drop the awaiter and the metadata, but not the header as a whole: a `WeakWaker` may be
+        // reading the state concurrently, so we can't create a mutable reference to it.
+        let raw = ptr as *mut HeaderWithMetadata<M>;
+        core::ptr::addr_of_mut!((*raw).header.awaiter).drop_in_place();
+        core::ptr::addr_of_mut!((*raw).metadata).drop_in_place();
 
         // Drop the schedule function.
         (schedule as *mut S).drop_in_place();
     });
 
-    // Finally, deallocate the memory reserved by the task.
-    alloc::alloc::dealloc(ptr as *mut u8, task_layout.layout);
+    // Finally, deallocate the memory reserved by the task unless a `WeakWaker` still needs it.
+    drop_weak(ptr);
 }
 
 /// Drops a task reference (`Runnable` or `Waker`).
@@ -682,6 +689,24 @@ pub(crate) unsafe fn drop_ref(ptr: *const ()) {
     // then destroy the task.
     if new & !(REFERENCE - 1) == 0 && new & TASK == 0 {
         (header.vtable.destroy)(ptr);
+    }
+}
+
+/// Drops a weak reference (a `WeakWaker` or the one owned by the task itself).
+///
+/// Deallocates the task if this was the last one. Everything inside the task that needs dropping
+/// has been dropped by then, so this never runs user code.
+#[inline]
+pub(crate) unsafe fn drop_weak(ptr: *const ()) {
+    let header = ptr as *const Header;
+    let layout = (*header).vtable.layout_info.layout;
+
+    // If this is the only weak reference left, nobody else can create another one, so we can skip
+    // the more expensive decrement. This is the common case of a task without any `WeakWaker`s.
+    if (*header).weak.load(Ordering::Acquire) == 1
+        || (*header).weak.fetch_sub(1, Ordering::AcqRel) == 1
+    {
+        alloc::alloc::dealloc(ptr as *mut u8, layout);
     }
 }
 

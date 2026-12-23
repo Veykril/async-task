@@ -2,11 +2,11 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::task::{RawWaker, Waker};
 
-#[cfg(not(feature = "portable-atomic"))]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering;
+#[cfg(not(feature = "portable-atomic"))]
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 #[cfg(feature = "portable-atomic")]
-use portable_atomic::AtomicUsize;
+use portable_atomic::{AtomicU32, AtomicUsize};
 
 use crate::raw::TaskVTable;
 use crate::state::*;
@@ -33,6 +33,12 @@ pub(crate) struct Header {
     ///
     /// This waker needs to be woken up once the task completes or is closed.
     pub(crate) awaiter: UnsafeCell<Option<Waker>>,
+
+    /// The number of `WeakWaker`s, plus one while the task has not been destroyed.
+    ///
+    /// The allocation is freed once this drops to zero. This is a `u32` because it then fits into
+    /// what would otherwise be padding on 64-bit targets.
+    pub(crate) weak: AtomicU32,
 
     /// The virtual table.
     ///

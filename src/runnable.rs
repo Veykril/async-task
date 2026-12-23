@@ -12,6 +12,7 @@ use crate::raw::drop_ref;
 use crate::raw::{allocate_task, RawTask};
 use crate::state::*;
 use crate::Task;
+use crate::WeakWaker;
 
 mod sealed {
     use super::*;
@@ -866,6 +867,14 @@ impl<M> Runnable<M> {
             let raw_waker = Header::clone_waker(self.ptr.as_ptr());
             Waker::from_raw(raw_waker)
         }
+    }
+
+    /// Returns a waker associated with this task that doesn't keep it alive.
+    ///
+    /// See [`WeakWaker`] for how executors can use this to cancel tasks that aren't scheduled.
+    pub fn weak_waker(&self) -> WeakWaker {
+        // SAFETY: This `Runnable` holds a reference to the task, so it hasn't been destroyed.
+        unsafe { WeakWaker::from_task(self.ptr) }
     }
 
     fn header(&self) -> &Header {

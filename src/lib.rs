@@ -111,11 +111,13 @@ mod runnable;
 mod state;
 mod task;
 mod utils;
+mod weak;
 
 pub use crate::runnable::{
     spawn, spawn_unchecked, Builder, Runnable, Schedule, ScheduleInfo, WithInfo,
 };
 pub use crate::task::{FallibleTask, Task};
+pub use crate::weak::WeakWaker;
 
 #[cfg(feature = "std")]
 pub use crate::runnable::spawn_local;
