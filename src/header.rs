@@ -49,6 +49,10 @@ pub(crate) struct Header {
     /// Whether or not a panic that occurs in the task should be propagated.
     #[cfg(feature = "std")]
     pub(crate) propagate_panic: bool,
+
+    /// The place of the task in the `TaskList` it was spawned into, if any.
+    #[cfg(feature = "task-list")]
+    pub(crate) links: crate::list::Links,
 }
 
 impl Header {

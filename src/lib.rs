@@ -106,6 +106,8 @@ macro_rules! leap_unwrap {
 }
 
 mod header;
+#[cfg(feature = "task-list")]
+mod list;
 mod raw;
 mod runnable;
 mod state;
@@ -118,6 +120,9 @@ pub use crate::runnable::{
 };
 pub use crate::task::{FallibleTask, Task};
 pub use crate::weak::WeakWaker;
+
+#[cfg(feature = "task-list")]
+pub use crate::list::{ListedTask, TaskList};
 
 #[cfg(feature = "std")]
 pub use crate::runnable::spawn_local;

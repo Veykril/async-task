@@ -32,6 +32,10 @@ pub struct Builder<M> {
     /// Whether or not a panic that occurs in the task should be propagated.
     #[cfg(feature = "std")]
     pub(crate) propagate_panic: bool,
+
+    /// The list the task joins.
+    #[cfg(feature = "task-list")]
+    pub(crate) list: Option<alloc::sync::Arc<crate::list::ListInner>>,
 }
 
 impl<M: Default> Default for Builder<M> {
@@ -187,6 +191,8 @@ impl Builder<()> {
             metadata: (),
             #[cfg(feature = "std")]
             propagate_panic: false,
+            #[cfg(feature = "task-list")]
+            list: None,
         }
     }
 
@@ -278,6 +284,9 @@ impl Builder<()> {
             metadata,
             #[cfg(feature = "std")]
             propagate_panic: self.propagate_panic,
+            // A list holds tasks with one type of metadata, which this changes.
+            #[cfg(feature = "task-list")]
+            list: None,
         }
     }
 }
@@ -345,6 +354,8 @@ impl<M> Builder<M> {
         Builder {
             metadata: self.metadata,
             propagate_panic,
+            #[cfg(feature = "task-list")]
+            list: self.list,
         }
     }
 }

@@ -17,6 +17,8 @@ exclude = ["/.*"]
 [features]
 default = ["std"]
 std = []
+# `TaskList`, which enumerates the tasks spawned into it. Each task grows by three pointers.
+task-list = ["std"]
 
 [dependencies]
 # Uses portable-atomic polyfill atomics on targets without them

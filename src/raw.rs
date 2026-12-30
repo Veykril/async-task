@@ -145,6 +145,8 @@ macro_rules! allocate_task {
             metadata,
             #[cfg(feature = "std")]
             propagate_panic,
+            #[cfg(feature = "task-list")]
+            list,
         } = $builder;
 
         // Write the header as the first field of the task.
@@ -162,9 +164,15 @@ macro_rules! allocate_task {
                 vtable: &RawTask::<$f, <$f as Future>::Output, $s, $m>::TASK_VTABLE,
                 #[cfg(feature = "std")]
                 propagate_panic,
+                #[cfg(feature = "task-list")]
+                links: crate::list::Links::new(list),
             },
             metadata,
         });
+
+        // The list reads the header and the metadata, which are both in place now.
+        #[cfg(feature = "task-list")]
+        crate::list::Links::link(ptr.cast());
 
         // Write the schedule function as the third field of the task.
         ($raw.schedule as *mut S).write($schedule);
@@ -656,6 +664,10 @@ unsafe fn destroy<S, M>(ptr: *const ()) {
     let header = ptr as *const Header;
     let task_layout = (*header).vtable.layout_info;
     let schedule = ptr.add_byte(task_layout.offset_s);
+
+    // Leave the list before dropping the metadata, which the list hands out.
+    #[cfg(feature = "task-list")]
+    crate::list::Links::unlink(NonNull::new_unchecked(ptr as *mut Header));
 
     // We need a safeguard against panics because destructors can panic.
     abort_on_panic(|| {
