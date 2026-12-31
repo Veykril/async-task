@@ -21,7 +21,18 @@ use crate::Builder;
 /// dropped and the [`Runnable`], the [`Task`] and all [`Waker`]s are gone, which is just before
 /// its metadata gets dropped.
 ///
-/// Cloning a `TaskList` gives another handle to the same list.
+/// Cloning a `TaskList` gives another handle to the same list. All handles have the same `M`,
+/// lifetimes included:
+///
+/// ```compile_fail
+/// use async_task::TaskList;
+///
+/// fn shorten<'a>(list: TaskList<&'static str>) -> TaskList<&'a str> {
+///     list
+/// }
+///
+/// shorten(TaskList::new());
+/// ```
 ///
 /// Spawning a task into the list and destroying one both take the list's lock.
 ///
@@ -52,8 +63,10 @@ use crate::Builder;
 pub struct TaskList<M = ()> {
     inner: Arc<ListInner>,
 
-    /// The list hands out `&M`.
-    _marker: PhantomData<*const M>,
+    /// The list hands out `&M` for the metadata its builders took. It is invariant in `M` so
+    /// that a handle with a shorter-lived `M` can't put metadata into a list that another handle
+    /// reads with a longer-lived one.
+    _marker: PhantomData<fn(M) -> M>,
 }
 
 // SAFETY: The list only gives shared access to the metadata of its tasks, and never drops it.
@@ -77,8 +90,9 @@ impl<M> TaskList<M> {
 
     /// Creates a builder whose task joins this list.
     ///
-    /// The metadata has to be chosen here because the list needs to know its type.
-    /// [`Builder::metadata()`] replaces it and returns a builder whose task doesn't join the list.
+    /// The metadata has to be chosen here because the list needs to know its type. For a
+    /// `TaskList<()>`, [`Builder::metadata()`] replaces it and returns a builder whose task
+    /// doesn't join the list.
     pub fn builder(&self, metadata: M) -> Builder<M> {
         Builder {
             metadata,
@@ -90,9 +104,13 @@ impl<M> TaskList<M> {
 
     /// Calls `f` for each task in the list, in the order they were spawned.
     ///
-    /// This holds the list's lock while it runs, so `f` must not spawn a task into this list, and
-    /// must not drop a [`Runnable`], [`Task`] or [`Waker`] of one of its tasks. Either would
-    /// deadlock or panic.
+    /// This holds the list's lock while it runs, and so does anything that spawns a task into
+    /// this list or destroys one of its tasks. `f` must not do either, or it deadlocks or panics.
+    /// A task can be destroyed by dropping, running, waking or canceling it through a
+    /// [`Runnable`], [`Task`], [`Waker`] or [`WeakWaker`]. For the same reason, `f` must not wait
+    /// for a lock that another thread holds while it does one of these.
+    ///
+    /// [`WeakWaker`]: crate::WeakWaker
     ///
     /// [`Runnable`]: crate::Runnable
     /// [`Task`]: crate::Task
@@ -154,9 +172,8 @@ impl<'a, M> ListedTask<'a, M> {
         self.metadata
     }
 
-    /// Whether the task was scheduled, which means its [`Runnable`] existed.
-    ///
-    /// A task that is woken while it runs is both scheduled and running.
+    /// Whether the task was scheduled: its [`Runnable`] existed or was about to, or the task had
+    /// been woken while it ran and would be scheduled again after that poll.
     ///
     /// [`Runnable`]: crate::Runnable
     pub fn is_scheduled(&self) -> bool {
@@ -168,7 +185,8 @@ impl<'a, M> ListedTask<'a, M> {
         self.state & RUNNING != 0
     }
 
-    /// Whether the task had completed or been canceled.
+    /// Whether the task had completed or been canceled, which includes a task whose poll
+    /// panicked.
     ///
     /// Such a task stays in the list while something still refers to it. A canceled task may also
     /// be scheduled or running, because its future is only dropped when the [`Runnable`] is run or
