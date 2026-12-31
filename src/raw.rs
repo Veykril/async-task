@@ -347,13 +347,14 @@ where
 
                 // Replace the future with its output.
                 drop_future::<F>(ptr, &Self::TASK_LAYOUT);
+                raw.output.write(out);
+
                 if let Some(hook) = hook.as_mut() {
                     // If the hook panics, the output is dropped and the task ends up canceled.
-                    let guard = HookGuard(ptr);
+                    let guard = OutputGuard::<T>(ptr, raw.output);
                     hook(RunKind::Poll);
                     mem::forget(guard);
                 }
-                raw.output.write(out);
 
                 // The task is now completed.
                 loop {
@@ -538,31 +539,58 @@ struct HookGuard(*const ());
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        let ptr = self.0;
-        let header = ptr as *const Header;
-
         unsafe {
-            let header = &*header;
-            // Mark the task as closed, not running and not scheduled.
-            header.state.fetch_or(CLOSED, Ordering::AcqRel);
-            let state = header
+            // Mark the task as closed.
+            (*(self.0 as *const Header))
                 .state
-                .fetch_and(!RUNNING & !SCHEDULED, Ordering::AcqRel);
-
-            // Take the awaiter out.
-            let mut awaiter = None;
-            if state & AWAITER != 0 {
-                awaiter = header.take(None);
-            }
-
-            // Drop the task reference.
-            drop_ref(ptr);
-
-            // Notify the awaiter that the future has been dropped.
-            if let Some(w) = awaiter {
-                abort_on_panic(|| w.wake());
-            }
+                .fetch_or(CLOSED, Ordering::AcqRel);
+            finish_closed(self.0);
         }
+    }
+}
+
+/// A guard that drops the output and closes the task if a hook panics after the future has
+/// completed.
+struct OutputGuard<T>(*const (), *mut Result<T, Panic>);
+
+impl<T> Drop for OutputGuard<T> {
+    fn drop(&mut self) {
+        unsafe {
+            // Mark the task as closed, so that the `Task` doesn't take the output.
+            (*(self.0 as *const Header))
+                .state
+                .fetch_or(CLOSED, Ordering::AcqRel);
+
+            // The output may use the metadata, and an awaiter must not see the task finish
+            // before the output is gone, so this comes first.
+            abort_on_panic(|| self.1.drop_in_place());
+            finish_closed(self.0);
+        }
+    }
+}
+
+/// Ends the run of a closed task that has dropped its future or its output.
+///
+/// Marks the task as not running and not scheduled, releases the reference of the `Runnable` and
+/// notifies the awaiter.
+unsafe fn finish_closed(ptr: *const ()) {
+    let header = &*(ptr as *const Header);
+    let state = header
+        .state
+        .fetch_and(!RUNNING & !SCHEDULED, Ordering::AcqRel);
+
+    // Take the awaiter out.
+    let mut awaiter = None;
+    if state & AWAITER != 0 {
+        awaiter = header.take(None);
+    }
+
+    // Drop the task reference.
+    drop_ref(ptr);
+
+    // Notify the awaiter that the task has ended.
+    if let Some(w) = awaiter {
+        abort_on_panic(|| w.wake());
     }
 }
 

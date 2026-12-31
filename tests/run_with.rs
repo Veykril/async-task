@@ -251,3 +251,98 @@ fn metadata_is_alive_in_after_for_a_detached_task_that_completes() {
     runnable.run_with(|_, _| {}, |metadata, ()| seen.push_str(metadata));
     assert_eq!(seen, "metadata");
 }
+
+/// A waker that logs when it is woken.
+fn logging_waker(log: &'static Log) -> std::task::Waker {
+    struct LogWake(&'static Log);
+    impl std::task::Wake for LogWake {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.push("wake");
+        }
+    }
+    std::sync::Arc::new(LogWake(log)).into()
+}
+
+#[test]
+fn panicking_after_drops_the_output_before_it_wakes_the_awaiter() {
+    struct Output(&'static Log);
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.push("drop output");
+        }
+    }
+
+    let log: &'static Log = Box::leak(Box::default());
+    let (runnable, task) = async_task::spawn(async move { Output(log) }, |_| {});
+    let mut task = Box::pin(task.fallible());
+    let waker = logging_waker(log);
+    assert!(task
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    let run = || runnable.run_with(|_, _| {}, |_, ()| panic!("after panics"));
+    assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+    assert_eq!(log.take(), ["drop output", "wake"]);
+    assert!(future::block_on(task).is_none());
+}
+
+#[test]
+fn panicking_after_drops_the_output_before_the_metadata() {
+    struct Metadata(&'static Log);
+    impl Drop for Metadata {
+        fn drop(&mut self) {
+            self.0.push("drop metadata");
+        }
+    }
+    struct Output(&'static Log);
+    impl Drop for Output {
+        fn drop(&mut self) {
+            self.0.push("drop output");
+        }
+    }
+
+    let log: &'static Log = Box::leak(Box::default());
+    let (runnable, task) = Builder::new()
+        .metadata(Metadata(log))
+        .spawn(move |_| async move { Output(log) }, |_| {});
+    task.detach();
+
+    let run = || runnable.run_with(|_, _| {}, |_, ()| panic!("after panics"));
+    assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+    assert_eq!(log.take(), ["drop output", "drop metadata"]);
+}
+
+#[test]
+fn panicking_after_finishes_a_task_canceled_during_its_poll() {
+    struct Metadata(&'static Log);
+    impl Drop for Metadata {
+        fn drop(&mut self) {
+            self.0.push("drop metadata");
+        }
+    }
+
+    let log: &'static Log = Box::leak(Box::default());
+    let (cancel, canceled) = flume::bounded::<Task<(), Metadata>>(1);
+    let (runnable, task) = Builder::new().metadata(Metadata(log)).spawn(
+        move |_| {
+            let inner = Logged {
+                log,
+                polled: false,
+                panic: false,
+            };
+            async move {
+                // Dropping the `Task` cancels the task this future belongs to.
+                drop(canceled.recv().unwrap());
+                inner.await
+            }
+        },
+        |_| {},
+    );
+    cancel.send(task).unwrap();
+
+    let run = || runnable.run_with(|_, _| {}, |_, ()| panic!("after panics"));
+    assert!(catch_unwind(AssertUnwindSafe(run)).is_err());
+    // The task gave up its last reference, so nothing of it is left.
+    assert_eq!(log.take(), ["poll", "drop", "drop metadata"]);
+}

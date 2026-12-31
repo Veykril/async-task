@@ -875,9 +875,10 @@ impl<M> Runnable<M> {
     /// thread runs the task during either. This lets an executor count or time the polls of a
     /// task in its metadata, which it can't reach anymore once [`run()`] returns.
     ///
-    /// `after` isn't called if the poll panics. If `before` or `after` panics, the task is
-    /// canceled and the panic is propagated, also with
-    /// [`propagate_panic`][`Builder::propagate_panic()`].
+    /// `after` isn't called if the poll panics, unless
+    /// [`propagate_panic`][`Builder::propagate_panic()`] catches that panic. If `before` or
+    /// `after` panics, the task is canceled and the panic is propagated, also with
+    /// `propagate_panic`.
     ///
     /// [`run()`]: Runnable::run()
     ///
