@@ -116,7 +116,7 @@ mod utils;
 mod weak;
 
 pub use crate::runnable::{
-    spawn, spawn_unchecked, Builder, Runnable, Schedule, ScheduleInfo, WithInfo,
+    spawn, spawn_unchecked, Builder, RunKind, Runnable, Schedule, ScheduleInfo, WithInfo,
 };
 pub use crate::task::{FallibleTask, Task};
 pub use crate::weak::WeakWaker;

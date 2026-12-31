@@ -99,6 +99,15 @@ impl ScheduleInfo {
     }
 }
 
+/// What [`Runnable::run_with()`] is about to do with the future of a task.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RunKind {
+    /// Poll the future.
+    Poll,
+    /// Drop the future without polling it, because the task was canceled.
+    Cancel,
+}
+
 /// The trait for scheduling functions.
 pub trait Schedule<M = ()>: sealed::Sealed<M> {
     /// The actual scheduling procedure.
@@ -851,7 +860,74 @@ impl<M> Runnable<M> {
         let header = ptr as *const Header;
         mem::forget(self);
 
-        unsafe { ((*header).vtable.run)(ptr) }
+        unsafe { ((*header).vtable.run)(ptr, None) }
+    }
+
+    /// Runs the task like [`run()`], calling `before` and `after` around what it does with the
+    /// future.
+    ///
+    /// `before` is told whether the future is about to be polled or, because the task was
+    /// canceled, only dropped. `after` is called once that is done. That includes dropping a
+    /// future that has completed, or whose task was canceled during the poll. A task that gets
+    /// canceled at the very moment its poll returns may drop its future after `after`.
+    ///
+    /// Both get the metadata of the task, and `after` also gets what `before` returned. No other
+    /// thread runs the task during either. This lets an executor count or time the polls of a
+    /// task in its metadata, which it can't reach anymore once [`run()`] returns.
+    ///
+    /// `after` isn't called if the poll panics. If `before` or `after` panics, the task is
+    /// canceled and the panic is propagated, also with
+    /// [`propagate_panic`][`Builder::propagate_panic()`].
+    ///
+    /// [`run()`]: Runnable::run()
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use async_task::Builder;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let (runnable, task) = Builder::new()
+    ///     .metadata(AtomicUsize::new(0))
+    ///     .spawn(|_| async {}, |_| {});
+    ///
+    /// runnable.run_with(
+    ///     |polls, _| polls.load(Ordering::Relaxed),
+    ///     |polls, before| polls.store(before + 1, Ordering::Relaxed),
+    /// );
+    /// assert_eq!(task.metadata().load(Ordering::Relaxed), 1);
+    /// ```
+    pub fn run_with<T>(
+        self,
+        before: impl FnOnce(&M, RunKind) -> T,
+        after: impl FnOnce(&M, T),
+    ) -> bool {
+        enum Hook<B, A, T> {
+            Before(B, A),
+            After(A, T),
+            Done,
+        }
+
+        let ptr = self.ptr.as_ptr();
+        let header = ptr as *const Header;
+        mem::forget(self);
+
+        let mut state = Hook::Before(before, after);
+        let mut hook = |kind| {
+            // SAFETY: The task calls this before it gives up the reference of the `Runnable`
+            // that keeps the metadata alive.
+            let metadata = unsafe { &(*(ptr as *const HeaderWithMetadata<M>)).metadata };
+            state = match mem::replace(&mut state, Hook::Done) {
+                Hook::Before(before, after) => Hook::After(after, before(metadata, kind)),
+                Hook::After(after, value) => {
+                    after(metadata, value);
+                    Hook::Done
+                }
+                Hook::Done => Hook::Done,
+            };
+        };
+
+        unsafe { ((*header).vtable.run)(ptr, Some(&mut hook)) }
     }
 
     /// Returns a waker associated with this task.

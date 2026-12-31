@@ -9,7 +9,7 @@ use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use core::sync::atomic::Ordering;
 
 use crate::header::{DropWakerAction, Header, HeaderWithMetadata};
-use crate::runnable::{Schedule, ScheduleInfo};
+use crate::runnable::{RunKind, Schedule, ScheduleInfo};
 use crate::state::*;
 use crate::utils::{abort, abort_on_panic, max, DropGuard, Layout};
 use crate::Runnable;
@@ -19,6 +19,9 @@ pub(crate) type Panic = alloc::boxed::Box<dyn core::any::Any + Send + 'static>;
 
 #[cfg(not(feature = "std"))]
 pub(crate) type Panic = core::convert::Infallible;
+
+/// What `Runnable::run_with()` has the task call around what it does with its future.
+pub(crate) type RunHook<'a> = &'a mut dyn FnMut(RunKind);
 
 /// The vtable for a task.
 pub(crate) struct TaskVTable {
@@ -34,7 +37,10 @@ pub(crate) struct TaskVTable {
     pub(crate) destroy: unsafe fn(*const ()),
 
     /// Runs the task.
-    pub(crate) run: unsafe fn(*const ()) -> bool,
+    ///
+    /// The hook is called twice: before the future gets polled or, for a canceled task, dropped,
+    /// and again once that is done.
+    pub(crate) run: unsafe fn(*const (), Option<RunHook<'_>>) -> bool,
 
     /// The memory layout of the task. This information enables
     /// debuggers to decode raw task memory blobs. Do not remove
@@ -230,8 +236,9 @@ where
     /// Runs a task.
     ///
     /// If polling its future panics, the task will be closed and the panic will be propagated into
-    /// the caller.
-    unsafe fn run(ptr: *const ()) -> bool {
+    /// the caller. The same goes for a panic of `hook`, which is called before the future gets
+    /// polled or, for a canceled task, dropped, and again once that is done.
+    unsafe fn run(ptr: *const (), mut hook: Option<RunHook<'_>>) -> bool {
         let raw = Self::from_ptr(ptr);
         let header = ptr as *const Header;
 
@@ -248,25 +255,41 @@ where
         loop {
             // If the task has already been closed, drop the task reference and return.
             if state & CLOSED != 0 {
+                if let Some(hook) = hook.as_mut() {
+                    // If the hook panics, finish like a `Runnable` that gets dropped.
+                    let runnable = Runnable::<M>::from_raw(NonNull::new_unchecked(ptr as *mut ()));
+                    hook(RunKind::Cancel);
+                    mem::forget(runnable);
+                }
+
                 // Drop the future.
                 drop_future::<F>(ptr, &Self::TASK_LAYOUT);
 
-                // Mark the task as unscheduled.
-                let state = (*header).state.fetch_and(!SCHEDULED, Ordering::AcqRel);
+                // The rest also has to happen if the hook panics.
+                let finish = DropGuard(|| {
+                    // Mark the task as unscheduled.
+                    let state = (*header).state.fetch_and(!SCHEDULED, Ordering::AcqRel);
 
-                // Take the awaiter out.
-                let mut awaiter = None;
-                if state & AWAITER != 0 {
-                    awaiter = (*header).take(None);
+                    // Take the awaiter out.
+                    let mut awaiter = None;
+                    if state & AWAITER != 0 {
+                        awaiter = (*header).take(None);
+                    }
+
+                    // Drop the task reference.
+                    drop_ref(ptr);
+
+                    // Notify the awaiter that the future has been dropped.
+                    if let Some(w) = awaiter {
+                        abort_on_panic(|| w.wake());
+                    }
+                });
+
+                // The reference of the `Runnable` still keeps the metadata alive.
+                if let Some(hook) = hook.as_mut() {
+                    hook(RunKind::Cancel);
                 }
-
-                // Drop the task reference.
-                drop_ref(ptr);
-
-                // Notify the awaiter that the future has been dropped.
-                if let Some(w) = awaiter {
-                    abort_on_panic(|| w.wake());
-                }
+                drop(finish);
                 return false;
             }
 
@@ -291,6 +314,10 @@ where
         // If available, we should also try to catch the panic so that it is propagated correctly.
         let guard = Guard::<F, T>(ptr, &Self::TASK_LAYOUT, PhantomData);
 
+        if let Some(hook) = hook.as_mut() {
+            hook(RunKind::Poll);
+        }
+
         // Panic propagation is not available for no_std.
         #[cfg(not(feature = "std"))]
         let poll = <F as Future>::poll(Pin::new_unchecked(&mut *raw.future), cx).map(Ok);
@@ -312,12 +339,20 @@ where
             }
         };
 
-        mem::forget(guard);
-
+        // Until the state changes below, the task is still running, so nothing else polls it or
+        // drops its metadata while the hook runs for the second time.
         match poll {
             Poll::Ready(out) => {
+                mem::forget(guard);
+
                 // Replace the future with its output.
                 drop_future::<F>(ptr, &Self::TASK_LAYOUT);
+                if let Some(hook) = hook.as_mut() {
+                    // If the hook panics, the output is dropped and the task ends up canceled.
+                    let guard = HookGuard(ptr);
+                    hook(RunKind::Poll);
+                    mem::forget(guard);
+                }
                 raw.output.write(out);
 
                 // The task is now completed.
@@ -365,6 +400,28 @@ where
             }
             Poll::Pending => {
                 let mut future_dropped = false;
+
+                match hook.as_mut() {
+                    Some(hook) => {
+                        // The hook comes after the drop of the future if the task was canceled
+                        // while it ran. A task that gets canceled later than this drops its
+                        // future in the loop below, after the hook.
+                        state = (*header).state.load(Ordering::Acquire);
+                        if state & CLOSED != 0 {
+                            mem::forget(guard);
+                            drop_future::<F>(ptr, &Self::TASK_LAYOUT);
+                            future_dropped = true;
+
+                            let guard = HookGuard(ptr);
+                            hook(RunKind::Poll);
+                            mem::forget(guard);
+                        } else {
+                            hook(RunKind::Poll);
+                            mem::forget(guard);
+                        }
+                    }
+                    None => mem::forget(guard),
+                }
 
                 // The task is still not completed.
                 loop {
@@ -460,6 +517,39 @@ where
 
             // Take the awaiter out.
             // Note that an awaiter may have registered while the destructor was running.
+            let mut awaiter = None;
+            if state & AWAITER != 0 {
+                awaiter = header.take(None);
+            }
+
+            // Drop the task reference.
+            drop_ref(ptr);
+
+            // Notify the awaiter that the future has been dropped.
+            if let Some(w) = awaiter {
+                abort_on_panic(|| w.wake());
+            }
+        }
+    }
+}
+
+/// A guard that closes the task if a hook panics after the future has been dropped.
+struct HookGuard(*const ());
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        let ptr = self.0;
+        let header = ptr as *const Header;
+
+        unsafe {
+            let header = &*header;
+            // Mark the task as closed, not running and not scheduled.
+            header.state.fetch_or(CLOSED, Ordering::AcqRel);
+            let state = header
+                .state
+                .fetch_and(!RUNNING & !SCHEDULED, Ordering::AcqRel);
+
+            // Take the awaiter out.
             let mut awaiter = None;
             if state & AWAITER != 0 {
                 awaiter = header.take(None);
